@@ -1,0 +1,29 @@
+services:
+  video-optimizer:
+    build: .
+    container_name: video-optimizer
+    restart: unless-stopped
+    ports:
+      - "8484:8484"
+    environment:
+      - PUID=99
+      - PGID=100
+      - UMASK=002
+      - TZ=Europe/Rome
+      - PORT=8484
+      - CONFIG_DIR=/config
+      - MEDIA_DIR=/media
+    volumes:
+      - /mnt/user/appdata/video-optimizer:/config
+      - /mnt/user/media:/media
+    # Optional: pass Intel/AMD GPU for VAAPI/QSV hardware encoding
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # Optional: pass NVIDIA GPU (requires Unraid Nvidia Driver plugin + --runtime=nvidia)
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
