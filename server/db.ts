@@ -1,7 +1,14 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ConversionSettings, JobStatus, Library, VideoJob } from './types.js';
+import type {
+  ConversionSettings,
+  JobStatus,
+  Library,
+  LibrarySettingsOverride,
+  StatsSummary,
+  VideoJob,
+} from './types.js';
 
 export const DEFAULT_SETTINGS: ConversionSettings = {
   encoder: 'libx265',
@@ -10,6 +17,7 @@ export const DEFAULT_SETTINGS: ConversionSettings = {
   bitrateKbps: 4000,
   maxBitrateKbps: 0,
   bufsizeKbps: 0,
+  twoPass: false,
   preset: 'medium',
   bitDepthMode: 'auto',
   hevcProfile: 'auto',
@@ -17,8 +25,9 @@ export const DEFAULT_SETTINGS: ConversionSettings = {
   tune: 'none',
   aqMode: -1,
   preserveHdrMetadata: true,
+  dolbyVisionMode: 'preserve',
   x265Params: '',
-  extraArgs: '',
+  extraArgs: '-max_muxing_queue_size 4096',
 
   maxResolution: 'original',
   deinterlace: 'none',
@@ -53,6 +62,12 @@ export const DEFAULT_SETTINGS: ConversionSettings = {
   preserveTimestamps: true,
   autoQueueOnScan: true,
   autoStartQueue: false,
+
+  notificationsEnabled: false,
+  webhookUrl: '',
+  notifyOnQueueComplete: true,
+  notifyOnJobFailed: true,
+  browserNotifications: false,
 };
 
 export function getConfigDir(): string {
@@ -97,6 +112,8 @@ export class AppDatabase {
         include_subfolders INTEGER NOT NULL DEFAULT 1,
         extensions TEXT NOT NULL DEFAULT '[".mkv",".mp4",".avi",".mov",".ts",".m4v"]',
         enabled INTEGER NOT NULL DEFAULT 1,
+        watch_enabled INTEGER NOT NULL DEFAULT 0,
+        settings_overrides TEXT,
         last_scanned_at TEXT,
         file_count INTEGER NOT NULL DEFAULT 0,
         hevc_count INTEGER NOT NULL DEFAULT 0,
@@ -116,6 +133,8 @@ export class AppDatabase {
         original_bit_depth INTEGER,
         target_bit_depth INTEGER,
         is_hdr INTEGER NOT NULL DEFAULT 0,
+        is_dolby_vision INTEGER NOT NULL DEFAULT 0,
+        dv_profile TEXT,
         original_width INTEGER,
         original_height INTEGER,
         original_bitrate INTEGER,
@@ -152,6 +171,23 @@ export class AppDatabase {
     }
     if (!colNames.has('is_hdr')) {
       this.db.exec('ALTER TABLE jobs ADD COLUMN is_hdr INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!colNames.has('is_dolby_vision')) {
+      this.db.exec('ALTER TABLE jobs ADD COLUMN is_dolby_vision INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!colNames.has('dv_profile')) {
+      this.db.exec('ALTER TABLE jobs ADD COLUMN dv_profile TEXT;');
+    }
+
+    const libCols = this.db
+      .prepare(`PRAGMA table_info(libraries)`)
+      .all() as Array<{ name: string }>;
+    const libColNames = new Set(libCols.map((c) => c.name));
+    if (!libColNames.has('watch_enabled')) {
+      this.db.exec('ALTER TABLE libraries ADD COLUMN watch_enabled INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!libColNames.has('settings_overrides')) {
+      this.db.exec('ALTER TABLE libraries ADD COLUMN settings_overrides TEXT;');
     }
 
     const existing = this.db
@@ -276,6 +312,8 @@ export class AppDatabase {
     includeSubfolders?: boolean;
     extensions?: string[];
     enabled?: boolean;
+    watchEnabled?: boolean;
+    settingsOverrides?: LibrarySettingsOverride | null;
   }): Library {
     const normalizedPath = path.resolve(input.path);
     const extensions = JSON.stringify(
@@ -283,17 +321,20 @@ export class AppDatabase {
         ? input.extensions.map((e) => (e.startsWith('.') ? e.toLowerCase() : `.${e.toLowerCase()}`))
         : ['.mkv', '.mp4', '.avi', '.mov', '.ts', '.m4v']
     );
+    const overridesJson = sanitizeOverrides(input.settingsOverrides);
     const res = this.db
       .prepare(
-        `INSERT INTO libraries (name, path, include_subfolders, extensions, enabled)
-         VALUES (?, ?, ?, ?, ?)`
+        `INSERT INTO libraries (name, path, include_subfolders, extensions, enabled, watch_enabled, settings_overrides)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         input.name.trim() || path.basename(normalizedPath) || normalizedPath,
         normalizedPath,
         input.includeSubfolders === false ? 0 : 1,
         extensions,
-        input.enabled === false ? 0 : 1
+        input.enabled === false ? 0 : 1,
+        input.watchEnabled ? 1 : 0,
+        overridesJson
       );
     return this.getLibrary(Number(res.lastInsertRowid))!;
   }
@@ -306,6 +347,8 @@ export class AppDatabase {
       includeSubfolders: boolean;
       extensions: string[];
       enabled: boolean;
+      watchEnabled: boolean;
+      settingsOverrides: LibrarySettingsOverride | null;
     }>
   ): Library | null {
     const current = this.getLibrary(id);
@@ -314,11 +357,15 @@ export class AppDatabase {
     const nextExtensions = input.extensions
       ? input.extensions.map((e) => (e.startsWith('.') ? e.toLowerCase() : `.${e.toLowerCase()}`))
       : current.extensions;
+    const nextOverrides =
+      input.settingsOverrides !== undefined
+        ? sanitizeOverrides(input.settingsOverrides)
+        : sanitizeOverrides(current.settingsOverrides);
 
     this.db
       .prepare(
         `UPDATE libraries
-         SET name = ?, path = ?, include_subfolders = ?, extensions = ?, enabled = ?
+         SET name = ?, path = ?, include_subfolders = ?, extensions = ?, enabled = ?, watch_enabled = ?, settings_overrides = ?
          WHERE id = ?`
       )
       .run(
@@ -333,6 +380,14 @@ export class AppDatabase {
             : 0,
         JSON.stringify(nextExtensions),
         input.enabled !== undefined ? (input.enabled ? 1 : 0) : current.enabled ? 1 : 0,
+        input.watchEnabled !== undefined
+          ? input.watchEnabled
+            ? 1
+            : 0
+          : current.watchEnabled
+            ? 1
+            : 0,
+        nextOverrides,
         id
       );
     return this.getLibrary(id);
@@ -378,6 +433,8 @@ export class AppDatabase {
     originalCodec?: string | null;
     originalBitDepth?: number | null;
     isHdr?: boolean;
+    isDolbyVision?: boolean;
+    dolbyVisionProfile?: string | null;
     originalWidth?: number | null;
     originalHeight?: number | null;
     originalBitrate?: number | null;
@@ -418,10 +475,10 @@ export class AppDatabase {
       .prepare(
         `INSERT INTO jobs (
            library_id, file_path, file_name, status,
-           original_codec, original_bit_depth, is_hdr,
+           original_codec, original_bit_depth, is_hdr, is_dolby_vision, dv_profile,
            original_width, original_height, original_bitrate,
            duration_sec, original_size_bytes, skip_reason
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         input.libraryId,
@@ -431,6 +488,8 @@ export class AppDatabase {
         input.originalCodec ?? null,
         input.originalBitDepth ?? null,
         input.isHdr ? 1 : 0,
+        input.isDolbyVision ? 1 : 0,
+        input.dolbyVisionProfile ?? null,
         input.originalWidth ?? null,
         input.originalHeight ?? null,
         input.originalBitrate ?? null,
@@ -507,6 +566,8 @@ export class AppDatabase {
       originalBitDepth: number | null;
       targetBitDepth: number | null;
       isHdr: boolean;
+      isDolbyVision: boolean;
+      dolbyVisionProfile: string | null;
       originalWidth: number | null;
       originalHeight: number | null;
       originalBitrate: number | null;
@@ -534,6 +595,8 @@ export class AppDatabase {
       originalBitDepth: 'original_bit_depth',
       targetBitDepth: 'target_bit_depth',
       isHdr: 'is_hdr',
+      isDolbyVision: 'is_dolby_vision',
+      dolbyVisionProfile: 'dv_profile',
       originalWidth: 'original_width',
       originalHeight: 'original_height',
       originalBitrate: 'original_bitrate',
@@ -558,7 +621,7 @@ export class AppDatabase {
       const col = colMap[key];
       if (col) {
         sets.push(`${col} = ?`);
-        values.push(key === 'isHdr' ? (val ? 1 : 0) : val);
+        values.push(key === 'isHdr' || key === 'isDolbyVision' ? (val ? 1 : 0) : val);
       }
     }
     if (sets.length === 0) return this.getJob(id);
@@ -660,6 +723,92 @@ export class AppDatabase {
     };
   }
 
+  getStats(): StatsSummary {
+    const agg = this.getAggregates();
+    const averageSavingsPercent =
+      agg.totalOriginalBytes > 0
+        ? Number(((agg.totalSavedBytes / agg.totalOriginalBytes) * 100).toFixed(1))
+        : 0;
+
+    const libRows = this.db
+      .prepare(
+        `SELECT
+           j.library_id AS libraryId,
+           COALESCE(l.name, 'Unassigned') AS libraryName,
+           COUNT(*) AS completedCount,
+           SUM(j.original_size_bytes) AS originalBytes,
+           SUM(COALESCE(j.new_size_bytes, 0)) AS newBytes,
+           SUM(COALESCE(j.space_saved_bytes, 0)) AS savedBytes
+         FROM jobs j
+         LEFT JOIN libraries l ON j.library_id = l.id
+         WHERE j.status = 'completed'
+         GROUP BY j.library_id
+         ORDER BY savedBytes DESC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const codecRows = this.db
+      .prepare(
+        `SELECT
+           LOWER(COALESCE(original_codec, 'unknown')) AS codec,
+           COUNT(*) AS count,
+           SUM(original_size_bytes) AS originalBytes,
+           SUM(COALESCE(space_saved_bytes, 0)) AS savedBytes
+         FROM jobs
+         WHERE status = 'completed'
+         GROUP BY LOWER(COALESCE(original_codec, 'unknown'))
+         ORDER BY savedBytes DESC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const dailyRows = this.db
+      .prepare(
+        `SELECT
+           SUBSTR(completed_at, 1, 10) AS date,
+           COUNT(*) AS count,
+           SUM(COALESCE(space_saved_bytes, 0)) AS savedBytes,
+           SUM(original_size_bytes) AS originalBytes
+         FROM jobs
+         WHERE status = 'completed' AND completed_at IS NOT NULL
+         GROUP BY SUBSTR(completed_at, 1, 10)
+         ORDER BY date DESC
+         LIMIT 30`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    return {
+      totalCompleted: agg.completedCount,
+      totalSkipped: agg.skippedCount,
+      totalFailed: agg.failedCount,
+      totalOriginalBytes: agg.totalOriginalBytes,
+      totalNewBytes: agg.totalNewBytes,
+      totalSavedBytes: agg.totalSavedBytes,
+      averageSavingsPercent,
+      byLibrary: libRows.map((r) => ({
+        libraryId: r.libraryId !== null && r.libraryId !== undefined ? Number(r.libraryId) : null,
+        libraryName: String(r.libraryName),
+        completedCount: Number(r.completedCount ?? 0),
+        originalBytes: Number(r.originalBytes ?? 0),
+        newBytes: Number(r.newBytes ?? 0),
+        savedBytes: Number(r.savedBytes ?? 0),
+      })),
+      byCodec: codecRows.map((r) => ({
+        codec: String(r.codec),
+        count: Number(r.count ?? 0),
+        originalBytes: Number(r.originalBytes ?? 0),
+        savedBytes: Number(r.savedBytes ?? 0),
+      })),
+      dailySavings: dailyRows
+        .map((r) => ({
+          date: String(r.date),
+          count: Number(r.count ?? 0),
+          savedBytes: Number(r.savedBytes ?? 0),
+          originalBytes: Number(r.originalBytes ?? 0),
+        }))
+        .reverse(),
+    };
+  }
+
   close(): void {
     this.db.close();
   }
@@ -671,12 +820,58 @@ function clampNumber(val: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, num));
 }
 
+export function resolveEffectiveSettings(
+  globalSettings: ConversionSettings,
+  library?: Library | null
+): ConversionSettings {
+  if (!library?.settingsOverrides) return globalSettings;
+  const o = library.settingsOverrides;
+  return {
+    ...globalSettings,
+    ...(o.crf !== undefined ? { crf: clampNumber(o.crf, 0, 51) } : {}),
+    ...(o.preset !== undefined ? { preset: o.preset } : {}),
+    ...(o.tune !== undefined ? { tune: o.tune } : {}),
+    ...(o.bitDepthMode !== undefined ? { bitDepthMode: o.bitDepthMode } : {}),
+    ...(o.audioMode !== undefined ? { audioMode: o.audioMode } : {}),
+    ...(o.maxResolution !== undefined ? { maxResolution: o.maxResolution } : {}),
+    ...(o.dolbyVisionMode !== undefined ? { dolbyVisionMode: o.dolbyVisionMode } : {}),
+  };
+}
+
+function sanitizeOverrides(
+  overrides: LibrarySettingsOverride | null | undefined
+): string | null {
+  if (!overrides) return null;
+  const cleaned: LibrarySettingsOverride = {};
+  if (overrides.crf !== undefined && !Number.isNaN(Number(overrides.crf))) {
+    cleaned.crf = clampNumber(overrides.crf, 0, 51);
+  }
+  if (overrides.preset) cleaned.preset = overrides.preset;
+  if (overrides.tune) cleaned.tune = overrides.tune;
+  if (overrides.bitDepthMode) cleaned.bitDepthMode = overrides.bitDepthMode;
+  if (overrides.audioMode) cleaned.audioMode = overrides.audioMode;
+  if (overrides.maxResolution) cleaned.maxResolution = overrides.maxResolution;
+  if (overrides.dolbyVisionMode) cleaned.dolbyVisionMode = overrides.dolbyVisionMode;
+  return Object.keys(cleaned).length > 0 ? JSON.stringify(cleaned) : null;
+}
+
 function mapLibraryRow(row: Record<string, unknown>): Library {
   let extensions: string[] = ['.mkv', '.mp4'];
   try {
     extensions = JSON.parse(String(row.extensions ?? '[]'));
   } catch {
     extensions = ['.mkv'];
+  }
+  let settingsOverrides: LibrarySettingsOverride | null = null;
+  if (row.settings_overrides) {
+    try {
+      const parsed = JSON.parse(String(row.settings_overrides)) as LibrarySettingsOverride;
+      if (parsed && Object.keys(parsed).length > 0) {
+        settingsOverrides = parsed;
+      }
+    } catch {
+      settingsOverrides = null;
+    }
   }
   return {
     id: Number(row.id),
@@ -685,6 +880,8 @@ function mapLibraryRow(row: Record<string, unknown>): Library {
     includeSubfolders: Number(row.include_subfolders) === 1,
     extensions,
     enabled: Number(row.enabled) === 1,
+    watchEnabled: Number(row.watch_enabled ?? 0) === 1,
+    settingsOverrides,
     lastScannedAt: row.last_scanned_at ? String(row.last_scanned_at) : null,
     fileCount: Number(row.file_count ?? 0),
     hevcCount: Number(row.hevc_count ?? 0),
@@ -712,6 +909,8 @@ function mapJobRow(row: Record<string, unknown>): VideoJob {
         ? Number(row.target_bit_depth)
         : null,
     isHdr: Number(row.is_hdr ?? 0) === 1,
+    isDolbyVision: Number(row.is_dolby_vision ?? 0) === 1,
+    dolbyVisionProfile: row.dv_profile ? String(row.dv_profile) : null,
     originalWidth: row.original_width !== null ? Number(row.original_width) : null,
     originalHeight: row.original_height !== null ? Number(row.original_height) : null,
     originalBitrate: row.original_bitrate !== null ? Number(row.original_bitrate) : null,

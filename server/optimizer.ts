@@ -1,8 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { AppDatabase } from './db.js';
+import { getConfigDir, resolveEffectiveSettings, type AppDatabase } from './db.js';
 import {
   buildFfmpegArgs,
   isAv1Codec,
@@ -10,6 +11,7 @@ import {
   probeVideo,
   resolveTargetBitDepth,
 } from './ffprobe.js';
+import { NotificationService } from './notifications.js';
 import { sse } from './sse.js';
 import type {
   ConversionSettings,
@@ -23,12 +25,14 @@ interface ActiveWorker {
   jobId: number;
   proc: ChildProcess | null;
   tempPath: string | null;
+  passLogFile: string | null;
   cancelled: boolean;
   skipRequested: boolean;
 }
 
 export class OptimizerEngine {
   private db: AppDatabase;
+  private notifications: NotificationService;
   private running = false;
   private paused = false;
   private waitingForSchedule = false;
@@ -36,10 +40,12 @@ export class OptimizerEngine {
   private logs: LogEntry[] = [];
   private logSeq = 1;
   private lastEmitAt = 0;
+  private processedInRun = 0;
   private scheduleTimer: NodeJS.Timeout | null = null;
 
-  constructor(db: AppDatabase) {
+  constructor(db: AppDatabase, notifications = new NotificationService()) {
     this.db = db;
+    this.notifications = notifications;
     this.scheduleTimer = setInterval(() => {
       if (this.running && !this.paused && this.waitingForSchedule) {
         this.fillWorkerSlots();
@@ -91,7 +97,7 @@ export class OptimizerEngine {
 
   emitDashboard(force = false): void {
     const now = Date.now();
-    if (!force && now - this.lastEmitAt < 400) return;
+    if (!force && now - this.lastEmitAt < 1000) return;
     this.lastEmitAt = now;
     sse.emit('dashboard', this.getSummary());
   }
@@ -103,6 +109,7 @@ export class OptimizerEngine {
     }
     this.running = true;
     this.paused = false;
+    this.processedInRun = 0;
     this.addLog('info', 'Optimization queue started');
     this.emitDashboard(true);
     this.fillWorkerSlots();
@@ -124,6 +131,51 @@ export class OptimizerEngine {
     }
     this.addLog('warn', 'Queue stopped and active runners cancelled');
     this.emitDashboard(true);
+  }
+
+  shutdown(): void {
+    this.running = false;
+    this.paused = false;
+    this.waitingForSchedule = false;
+    for (const worker of this.workers.values()) {
+      worker.cancelled = true;
+      try {
+        worker.proc?.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      if (worker.tempPath) {
+        try {
+          fsSync.unlinkSync(worker.tempPath);
+        } catch {
+          // ignore
+        }
+      }
+      if (worker.passLogFile) {
+        cleanupPassLogsSync(worker.passLogFile);
+      }
+    }
+  }
+
+  async cleanupStaleTempFiles(): Promise<number> {
+    const dirs = new Set<string>();
+    const settings = this.db.getSettings();
+    if (settings.customTempDir.trim()) {
+      dirs.add(settings.customTempDir.trim());
+    }
+    dirs.add(path.join(getConfigDir(), 'temp'));
+    for (const lib of this.db.listLibraries()) {
+      dirs.add(lib.path);
+    }
+
+    let removed = 0;
+    for (const dir of dirs) {
+      removed += await removeTempFilesInDir(dir, true);
+    }
+    if (removed > 0) {
+      this.addLog('info', `Cleaned up ${removed} stale temporary file(s) from previous run`);
+    }
+    return removed;
   }
 
   cancelJob(jobId: number): boolean {
@@ -196,14 +248,29 @@ export class OptimizerEngine {
       this.addLog('info', 'Queue finished — no pending jobs remaining');
       this.emitDashboard(true);
       sse.emit('jobs_changed', {});
+
+      if (this.processedInRun > 0 && settings.notifyOnQueueComplete) {
+        const agg = this.db.getAggregates();
+        const savedGb = (agg.totalSavedBytes / (1024 * 1024 * 1024)).toFixed(2);
+        void this.notifications.send(settings, {
+          event: 'queue_complete',
+          level: 'success',
+          title: 'Optimization Queue Finished',
+          message: `Processed ${this.processedInRun} job(s). Total space saved: ${savedGb} GB across ${agg.completedCount} completed files.`,
+        });
+      }
+      this.processedInRun = 0;
     }
   }
 
-  private async runJob(job: VideoJob, settings: ConversionSettings): Promise<void> {
+  private async runJob(job: VideoJob, globalSettings: ConversionSettings): Promise<void> {
+    const library = job.libraryId ? this.db.getLibrary(job.libraryId) : null;
+    const settings = resolveEffectiveSettings(globalSettings, library);
     const worker: ActiveWorker = {
       jobId: job.id,
       proc: null,
       tempPath: null,
+      passLogFile: null,
       cancelled: false,
       skipRequested: false,
     };
@@ -231,12 +298,38 @@ export class OptimizerEngine {
         originalBitDepth: probe.bitDepth,
         targetBitDepth,
         isHdr: probe.isHdr,
+        isDolbyVision: probe.isDolbyVision,
+        dolbyVisionProfile: probe.dolbyVisionProfile,
         originalWidth: probe.width,
         originalHeight: probe.height,
         originalBitrate: probe.bitrate,
         durationSec: probe.durationSec,
         originalSizeBytes: originalSize,
       });
+
+      if (probe.isDolbyVision && settings.dolbyVisionMode === 'skip') {
+        const dvLabel = probe.dolbyVisionProfile
+          ? `Dolby Vision (Profile ${probe.dolbyVisionProfile})`
+          : 'Dolby Vision';
+        this.db.updateJob(job.id, {
+          status: 'skipped',
+          skipReason: `${dvLabel} skipped by rule`,
+          completedAt: new Date().toISOString(),
+        });
+        this.addLog('info', `Skipped ${job.fileName} (${dvLabel})`);
+        return;
+      }
+
+      if (
+        probe.isDolbyVision &&
+        settings.dolbyVisionMode === 'strip_to_hdr10' &&
+        probe.dolbyVisionProfile === '5'
+      ) {
+        this.addLog(
+          'warn',
+          `${job.fileName} is Dolby Vision Profile 5 (no HDR10 base layer); colors may shift when stripping DV`
+        );
+      }
 
       if (settings.skipAlreadyHevc && isHevcCodec(probe.videoCodec)) {
         this.db.updateJob(job.id, {
@@ -293,27 +386,67 @@ export class OptimizerEngine {
       const tempPath = path.join(tempDir, `.opti-tmp-${job.id}-${Date.now()}${outputExt}`);
       worker.tempPath = tempPath;
 
+      const useTwoPass = settings.twoPass && settings.rateControl === 'bitrate';
+      const passLogFile = useTwoPass
+        ? path.join(tempDir, `.opti-pass-${job.id}-${Date.now()}`)
+        : null;
+      worker.passLogFile = passLogFile;
+
       this.db.updateJob(job.id, {
         status: 'processing',
         outputPath: finalOutputPath,
       });
       this.addLog(
         'info',
-        `Optimizing ${job.fileName} (${probe.videoCodec} ${probe.bitDepth}-bit → HEVC ${targetBitDepth}-bit)`
+        `Optimizing ${job.fileName} (${probe.videoCodec} ${probe.bitDepth}-bit → HEVC ${targetBitDepth}-bit${useTwoPass ? ', 2-pass' : ''})`
       );
       this.emitDashboard(true);
       sse.emit('jobs_changed', {});
 
-      const ffmpegArgs = buildFfmpegArgs(job.filePath, tempPath, settings, probe);
+      if (useTwoPass && passLogFile) {
+        const nullTarget = process.platform === 'win32' ? 'NUL' : '/dev/null';
+        const pass1Args = buildFfmpegArgs(job.filePath, nullTarget, settings, probe, {
+          pass: 1,
+          passLogFile,
+        });
+        this.addLog('info', `${job.fileName}: Pass 1/2 (bitrate analysis)...`);
+        await this.executeFfmpeg(
+          job.id,
+          pass1Args,
+          nullTarget,
+          probe.durationSec,
+          settings.processPriority,
+          worker,
+          { progressOffset: 0, progressScale: 0.5 }
+        );
 
-      await this.executeFfmpeg(
-        job.id,
-        ffmpegArgs,
-        tempPath,
-        probe.durationSec,
-        settings.processPriority,
-        worker
-      );
+        if (!worker.cancelled && !worker.skipRequested) {
+          const pass2Args = buildFfmpegArgs(job.filePath, tempPath, settings, probe, {
+            pass: 2,
+            passLogFile,
+          });
+          this.addLog('info', `${job.fileName}: Pass 2/2 (final encode)...`);
+          await this.executeFfmpeg(
+            job.id,
+            pass2Args,
+            tempPath,
+            probe.durationSec,
+            settings.processPriority,
+            worker,
+            { progressOffset: 50, progressScale: 0.5 }
+          );
+        }
+      } else {
+        const ffmpegArgs = buildFfmpegArgs(job.filePath, tempPath, settings, probe);
+        await this.executeFfmpeg(
+          job.id,
+          ffmpegArgs,
+          tempPath,
+          probe.durationSec,
+          settings.processPriority,
+          worker
+        );
+      }
 
       if (worker.cancelled) {
         await safeUnlink(tempPath);
@@ -419,8 +552,20 @@ export class OptimizerEngine {
           completedAt: new Date().toISOString(),
         });
         this.addLog('error', `Failed ${job.fileName}: ${message}`);
+        if (globalSettings.notifyOnJobFailed) {
+          void this.notifications.send(globalSettings, {
+            event: 'job_failed',
+            level: 'error',
+            title: `Job Failed: ${job.fileName}`,
+            message: message.slice(0, 300),
+          });
+        }
       }
     } finally {
+      this.processedInRun++;
+      if (worker.passLogFile) {
+        await cleanupPassLogs(worker.passLogFile);
+      }
       this.workers.delete(job.id);
       this.emitDashboard(true);
       sse.emit('jobs_changed', {});
@@ -434,7 +579,11 @@ export class OptimizerEngine {
     tempPath: string,
     durationSec: number,
     priority: ProcessPriority,
-    worker: ActiveWorker
+    worker: ActiveWorker,
+    progressMap: { progressOffset: number; progressScale: number } = {
+      progressOffset: 0,
+      progressScale: 1,
+    }
   ): Promise<void> {
     return new Promise((resolve, reject) => {
       const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -487,10 +636,14 @@ export class OptimizerEngine {
             }
           } else if (key === 'progress') {
             const outSec = latestOutTimeUs / 1_000_000;
-            const pct =
+            const rawPct =
               durationSec > 0
                 ? Math.min(99.9, Math.max(0, (outSec / durationSec) * 100))
                 : 0;
+            const pct = Math.min(
+              99.9,
+              progressMap.progressOffset + rawPct * progressMap.progressScale
+            );
 
             let etaSeconds: number | null = null;
             if (durationSec > 0 && outSec > 1) {
@@ -662,4 +815,68 @@ function parseSpeedMultiplier(speed: string | null): number | null {
 
 function formatSignedPct(pct: number): string {
   return `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
+}
+
+async function cleanupPassLogs(passLogPrefix: string): Promise<void> {
+  const dir = path.dirname(passLogPrefix);
+  const base = path.basename(passLogPrefix);
+  try {
+    const entries = await fs.readdir(dir);
+    for (const name of entries) {
+      if (name.startsWith(base)) {
+        await safeUnlink(path.join(dir, name));
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function cleanupPassLogsSync(passLogPrefix: string): void {
+  const dir = path.dirname(passLogPrefix);
+  const base = path.basename(passLogPrefix);
+  try {
+    const entries = fsSync.readdirSync(dir);
+    for (const name of entries) {
+      if (name.startsWith(base)) {
+        try {
+          fsSync.unlinkSync(path.join(dir, name));
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function removeTempFilesInDir(dirPath: string, recursive: boolean): Promise<number> {
+  let removed = 0;
+  let dirents;
+  try {
+    dirents = await fs.readdir(dirPath, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+
+  for (const entry of dirents) {
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      if (recursive && !entry.name.startsWith('.')) {
+        removed += await removeTempFilesInDir(full, true);
+      }
+    } else if (
+      entry.isFile() &&
+      (entry.name.startsWith('.opti-tmp-') || entry.name.startsWith('.opti-pass-'))
+    ) {
+      try {
+        await fs.unlink(full);
+        removed++;
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return removed;
 }

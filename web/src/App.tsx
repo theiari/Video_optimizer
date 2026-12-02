@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
+  BarChart3,
   Film,
   FolderOpen,
   LayoutDashboard,
@@ -10,6 +11,7 @@ import { api } from './api';
 import { DashboardTab } from './components/DashboardTab';
 import { LibrariesTab } from './components/LibrariesTab';
 import { SettingsTab } from './components/SettingsTab';
+import { StatsTab } from './components/StatsTab';
 import type {
   ConversionSettings,
   DashboardSummary,
@@ -18,7 +20,7 @@ import type {
   VideoJob,
 } from './types';
 
-type TabKey = 'dashboard' | 'libraries' | 'settings';
+type TabKey = 'dashboard' | 'libraries' | 'stats' | 'settings';
 
 const EMPTY_DASHBOARD: DashboardSummary = {
   queueRunning: false,
@@ -102,6 +104,24 @@ export function App() {
       void refreshJobsAndLibs();
     });
 
+    es.addEventListener('notification', (ev) => {
+      try {
+        const data = JSON.parse((ev as MessageEvent).data) as {
+          title?: string;
+          message?: string;
+        };
+        if (
+          typeof Notification !== 'undefined' &&
+          Notification.permission === 'granted' &&
+          data.title
+        ) {
+          new Notification(data.title, { body: data.message });
+        }
+      } catch {
+        // ignore
+      }
+    });
+
     es.onerror = () => {
       setConnected(false);
     };
@@ -127,6 +147,11 @@ export function App() {
       label: 'Libraries',
       icon: FolderOpen,
       badge: libraries.length,
+    },
+    {
+      key: 'stats',
+      label: 'Stats',
+      icon: BarChart3,
     },
     {
       key: 'settings',
@@ -229,6 +254,8 @@ export function App() {
             onRefresh={() => void refreshJobsAndLibs()}
           />
         )}
+
+        {activeTab === 'stats' && <StatsTab />}
 
         {activeTab === 'settings' && settings && (
           <SettingsTab

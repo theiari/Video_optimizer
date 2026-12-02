@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react';
 import {
+  Bell,
   Check,
   Clock,
   Cpu,
   Filter,
   Gauge,
   Save,
+  Send,
   Server,
   ShieldCheck,
   Sliders,
@@ -20,6 +22,7 @@ import type {
   BitDepthMode,
   ConversionSettings,
   DeinterlaceMode,
+  DolbyVisionMode,
   EncoderType,
   HevcProfile,
   MaxResolution,
@@ -38,7 +41,7 @@ interface SettingsTabProps {
   onSaved: (next: ConversionSettings) => void;
 }
 
-type SettingsSection = 'video' | 'runners' | 'filters_audio' | 'rules';
+type SettingsSection = 'video' | 'runners' | 'filters_audio' | 'rules' | 'notifications';
 
 const PRESETS = [
   'ultrafast',
@@ -60,6 +63,8 @@ export function SettingsTab({ settings, capabilities, onSaved }: SettingsTabProp
   const [error, setError] = useState<string | null>(null);
   const [previewBitDepth, setPreviewBitDepth] = useState<8 | 10>(8);
   const [commandPreview, setCommandPreview] = useState<string>('');
+  const [testingNotif, setTestingNotif] = useState(false);
+  const [notifStatus, setNotifStatus] = useState<string | null>(null);
 
   useEffect(() => {
     setForm(settings);
@@ -193,7 +198,39 @@ export function SettingsTab({ settings, capabilities, onSaved }: SettingsTabProp
     { id: 'runners', label: 'Runners & CPU', icon: Server },
     { id: 'filters_audio', label: 'Filters, Audio & Subs', icon: Volume2 },
     { id: 'rules', label: 'Safety & Skip Rules', icon: ShieldCheck },
+    { id: 'notifications', label: 'Notifications', icon: Bell },
   ];
+
+  const handleTestNotification = async () => {
+    setTestingNotif(true);
+    setNotifStatus(null);
+    try {
+      const res = await api.testNotification(form);
+      setNotifStatus(
+        res.sentWebhook
+          ? 'Test webhook & browser notification sent!'
+          : 'Browser notification emitted (enable webhook URL above to also test webhook).'
+      );
+    } catch (err) {
+      setNotifStatus(err instanceof Error ? err.message : 'Test failed');
+    } finally {
+      setTestingNotif(false);
+    }
+  };
+
+  const requestBrowserPermission = async () => {
+    if (typeof Notification === 'undefined') {
+      setNotifStatus('Browser notifications are not supported in this browser.');
+      return;
+    }
+    const perm = await Notification.requestPermission();
+    if (perm === 'granted') {
+      update('browserNotifications', true);
+      setNotifStatus('Browser notification permission granted.');
+    } else {
+      setNotifStatus(`Browser notification permission: ${perm}`);
+    }
+  };
 
   return (
     <form onSubmit={handleSave} className="space-y-6 pb-10">
@@ -387,43 +424,56 @@ export function SettingsTab({ settings, capabilities, onSaved }: SettingsTabProp
                   </div>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                  <div>
-                    <label className="mb-1 block text-xs text-slate-300">Target (kbps)</label>
-                    <input
-                      type="number"
-                      min={200}
-                      max={100000}
-                      step={100}
-                      value={form.bitrateKbps}
-                      onChange={(e) => update('bitrateKbps', Number(e.target.value))}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-sm text-white focus:border-indigo-500 focus:outline-none"
-                    />
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div>
+                      <label className="mb-1 block text-xs text-slate-300">Target (kbps)</label>
+                      <input
+                        type="number"
+                        min={200}
+                        max={100000}
+                        step={100}
+                        value={form.bitrateKbps}
+                        onChange={(e) => update('bitrateKbps', Number(e.target.value))}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-sm text-white focus:border-indigo-500 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-slate-300">Maxrate (0=off)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={150000}
+                        step={100}
+                        value={form.maxBitrateKbps}
+                        onChange={(e) => update('maxBitrateKbps', Number(e.target.value))}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-sm text-white focus:border-indigo-500 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-slate-300">Bufsize (0=auto)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={300000}
+                        step={500}
+                        value={form.bufsizeKbps}
+                        onChange={(e) => update('bufsizeKbps', Number(e.target.value))}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-sm text-white focus:border-indigo-500 focus:outline-none"
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label className="mb-1 block text-xs text-slate-300">Maxrate (0=off)</label>
+                  <label className="flex cursor-pointer items-center gap-2 pt-1 text-xs text-slate-200">
                     <input
-                      type="number"
-                      min={0}
-                      max={150000}
-                      step={100}
-                      value={form.maxBitrateKbps}
-                      onChange={(e) => update('maxBitrateKbps', Number(e.target.value))}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-sm text-white focus:border-indigo-500 focus:outline-none"
+                      type="checkbox"
+                      checked={form.twoPass}
+                      onChange={(e) => update('twoPass', e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-indigo-600"
                     />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs text-slate-300">Bufsize (0=auto)</label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={300000}
-                      step={500}
-                      value={form.bufsizeKbps}
-                      onChange={(e) => update('bufsizeKbps', Number(e.target.value))}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-sm text-white focus:border-indigo-500 focus:outline-none"
-                    />
-                  </div>
+                    <span>
+                      Enable <strong>Two-Pass VBR</strong> (Pass 1 analyzes, Pass 2 allocates bits)
+                    </span>
+                  </label>
                 </div>
               )}
             </div>
@@ -431,9 +481,22 @@ export function SettingsTab({ settings, capabilities, onSaved }: SettingsTabProp
             {/* Color Bit Depth Auto-Detector */}
             <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
               <div>
-                <label className="mb-1.5 block text-xs font-semibold text-white">
-                  Color Bit-Depth Detection
-                </label>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold text-white">
+                    Color Bit-Depth Detection
+                  </label>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                      form.bitDepthMode === 'auto'
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : 'bg-amber-500/15 text-amber-300'
+                    }`}
+                  >
+                    {form.bitDepthMode === 'auto'
+                      ? 'Auto-Detect Active'
+                      : `Forced ${form.bitDepthMode}`}
+                  </span>
+                </div>
                 <select
                   value={form.bitDepthMode}
                   onChange={(e) => update('bitDepthMode', e.target.value as BitDepthMode)}
@@ -448,6 +511,21 @@ export function SettingsTab({ settings, capabilities, onSaved }: SettingsTabProp
                 <p className="mt-1.5 text-[11px] text-slate-400">
                   Auto inspects each file with <code className="text-slate-300">ffprobe</code> so 8-bit movies stay 8-bit and 10-bit/HDR movies stay 10-bit.
                 </p>
+              </div>
+
+              <div>
+                <label className="mb-1.5 block text-xs font-semibold text-white">
+                  Dolby Vision Handling
+                </label>
+                <select
+                  value={form.dolbyVisionMode}
+                  onChange={(e) => update('dolbyVisionMode', e.target.value as DolbyVisionMode)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                >
+                  <option value="preserve">Preserve HDR / Dolby Vision Metadata (Default)</option>
+                  <option value="strip_to_hdr10">Strip DV Layer → Standard HDR10 (10-bit)</option>
+                  <option value="skip">Skip Dolby Vision Files</option>
+                </select>
               </div>
 
               <label className="flex cursor-pointer items-center gap-2 pt-1 text-xs text-slate-200">
@@ -1036,6 +1114,105 @@ export function SettingsTab({ settings, capabilities, onSaved }: SettingsTabProp
         </div>
       )}
 
+      {/* SECTION 5: NOTIFICATIONS */}
+      {section === 'notifications' && (
+        <div className="space-y-4 rounded-2xl border border-slate-800/90 bg-slate-900/70 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+            <div>
+              <h2 className="flex items-center gap-2 text-base font-semibold text-white">
+                <Bell className="h-4 w-4 text-indigo-400" />
+                Notifications & Webhooks
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-400">
+                Get alerted via Discord, Slack, ntfy, custom JSON webhook, or browser notifications.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={testingNotif}
+              onClick={() => void handleTestNotification()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-50"
+            >
+              <Send className="h-3.5 w-3.5" />
+              {testingNotif ? 'Sending...' : 'Test Notification'}
+            </button>
+          </div>
+
+          {notifStatus && (
+            <div className="rounded-xl border border-slate-700 bg-slate-950/70 px-4 py-2.5 text-xs text-slate-200">
+              {notifStatus}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
+              <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-white">
+                <input
+                  type="checkbox"
+                  checked={form.notificationsEnabled}
+                  onChange={(e) => update('notificationsEnabled', e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-indigo-600"
+                />
+                Enable Webhook Notifications
+              </label>
+              <div>
+                <label className="mb-1.5 block text-xs text-slate-300">
+                  Webhook URL (Discord, Slack, ntfy, or generic JSON)
+                </label>
+                <input
+                  type="url"
+                  disabled={!form.notificationsEnabled}
+                  value={form.webhookUrl}
+                  onChange={(e) => update('webhookUrl', e.target.value)}
+                  placeholder="https://discord.com/api/webhooks/..."
+                  className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none disabled:opacity-40"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
+              <span className="block text-xs font-semibold text-white">Trigger Events</span>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={form.notifyOnQueueComplete}
+                  onChange={(e) => update('notifyOnQueueComplete', e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-indigo-600"
+                />
+                Notify when optimization queue finishes
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={form.notifyOnJobFailed}
+                  onChange={(e) => update('notifyOnJobFailed', e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-indigo-600"
+                />
+                Notify when a conversion job fails
+              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 pt-2">
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={form.browserNotifications}
+                    onChange={(e) => update('browserNotifications', e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-indigo-600"
+                  />
+                  Browser desktop notifications
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void requestBrowserPermission()}
+                  className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+                >
+                  Allow in Browser
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Live FFmpeg Command Preview */}
       <div className="rounded-2xl border border-slate-800/90 bg-slate-950/80 p-4">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -1064,7 +1241,7 @@ export function SettingsTab({ settings, capabilities, onSaved }: SettingsTabProp
             </button>
           </div>
         </div>
-        <div className="overflow-x-auto rounded-xl bg-slate-900/80 p-3 font-mono text-[11px] text-emerald-300">
+        <div className="overflow-x-auto whitespace-pre-wrap rounded-xl bg-slate-900/80 p-3 font-mono text-[11px] text-emerald-300">
           {commandPreview || 'Generating command preview...'}
         </div>
       </div>

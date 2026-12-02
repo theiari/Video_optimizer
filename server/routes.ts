@@ -2,11 +2,19 @@ import { Router } from 'express';
 import fs from 'node:fs/promises';
 import type { AppDatabase } from './db.js';
 import { buildFfmpegArgs, detectCapabilities } from './ffprobe.js';
+import { NotificationService } from './notifications.js';
 import type { OptimizerEngine } from './optimizer.js';
 import { browseDirectory, scanLibrary } from './scanner.js';
 import { sse } from './sse.js';
+import type { LibrarySettingsOverride } from './types.js';
+import type { LibraryWatcher } from './watcher.js';
 
-export function createApiRouter(db: AppDatabase, engine: OptimizerEngine): Router {
+export function createApiRouter(
+  db: AppDatabase,
+  engine: OptimizerEngine,
+  watcher?: LibraryWatcher,
+  notifications = new NotificationService()
+): Router {
   const router = Router();
 
   router.get('/health', (_req, res) => {
@@ -135,6 +143,8 @@ export function createApiRouter(db: AppDatabase, engine: OptimizerEngine): Route
       includeSubfolders?: boolean;
       extensions?: string[];
       enabled?: boolean;
+      watchEnabled?: boolean;
+      settingsOverrides?: LibrarySettingsOverride | null;
     };
 
     if (!body?.path || typeof body.path !== 'string') {
@@ -160,7 +170,10 @@ export function createApiRouter(db: AppDatabase, engine: OptimizerEngine): Route
         includeSubfolders: body.includeSubfolders,
         extensions: body.extensions,
         enabled: body.enabled,
+        watchEnabled: body.watchEnabled,
+        settingsOverrides: body.settingsOverrides,
       });
+      watcher?.syncWatchers();
       res.status(201).json(lib);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to create library';
@@ -175,6 +188,7 @@ export function createApiRouter(db: AppDatabase, engine: OptimizerEngine): Route
       res.status(404).json({ error: 'Library not found' });
       return;
     }
+    watcher?.restartLibraryWatcher(id);
     res.json(updated);
   });
 
@@ -185,6 +199,7 @@ export function createApiRouter(db: AppDatabase, engine: OptimizerEngine): Route
       res.status(404).json({ error: 'Library not found' });
       return;
     }
+    watcher?.syncWatchers();
     res.json({ ok: true });
   });
 
@@ -247,6 +262,26 @@ export function createApiRouter(db: AppDatabase, engine: OptimizerEngine): Route
     }
   });
 
+  // Stats & Notifications
+  router.get('/stats', (_req, res) => {
+    res.json(db.getStats());
+  });
+
+  router.post('/notifications/test', async (req, res) => {
+    const settings = { ...db.getSettings(), ...(req.body?.settings ?? {}) };
+    const result = await notifications.send(settings, {
+      event: 'test',
+      level: 'info',
+      title: 'HEVC Video Optimizer Test',
+      message: 'Webhook and browser notifications are configured properly!',
+    });
+    if (result.error) {
+      res.status(400).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, sentWebhook: result.sentWebhook });
+  });
+
   // Settings
   router.get('/settings', (_req, res) => {
     res.json(db.getSettings());
@@ -265,7 +300,7 @@ export function createApiRouter(db: AppDatabase, engine: OptimizerEngine): Route
   router.post('/settings/preview-command', (req, res) => {
     const sampleBitDepth = Number(req.body?.sampleBitDepth ?? 8);
     const settings = { ...db.getSettings(), ...(req.body?.settings ?? {}) };
-    const args = buildFfmpegArgs('/media/Movies/Sample.mkv', '/media/Movies/.opti-tmp.mkv', settings, {
+    const sampleProbe = {
       durationSec: 3600,
       videoCodec: 'h264',
       videoProfile: sampleBitDepth >= 10 ? 'High 10' : 'High',
@@ -275,12 +310,43 @@ export function createApiRouter(db: AppDatabase, engine: OptimizerEngine): Route
       pixelFormat: sampleBitDepth >= 10 ? 'yuv420p10le' : 'yuv420p',
       bitDepth: sampleBitDepth,
       isHdr: false,
+      isDolbyVision: false,
+      dolbyVisionProfile: null,
       colorPrimaries: null,
       colorTransfer: null,
       colorSpace: null,
       audioStreams: [{ index: 1, codec: 'dts', language: 'eng', channels: 6 }],
       subtitleStreams: [{ index: 2, codec: 'subrip', language: 'eng' }],
-    });
+    };
+
+    const useTwoPass = Boolean(settings.twoPass && settings.rateControl === 'bitrate');
+    if (useTwoPass) {
+      const pass1Args = buildFfmpegArgs(
+        '/media/Movies/Sample.mkv',
+        '/dev/null',
+        settings,
+        sampleProbe,
+        { pass: 1, passLogFile: '/media/Movies/.opti-pass' }
+      );
+      const pass2Args = buildFfmpegArgs(
+        '/media/Movies/Sample.mkv',
+        '/media/Movies/.opti-tmp.mkv',
+        settings,
+        sampleProbe,
+        { pass: 2, passLogFile: '/media/Movies/.opti-pass' }
+      );
+      res.json({
+        command: `Pass 1: ffmpeg ${pass1Args.join(' ')}\nPass 2: ffmpeg ${pass2Args.join(' ')}`,
+      });
+      return;
+    }
+
+    const args = buildFfmpegArgs(
+      '/media/Movies/Sample.mkv',
+      '/media/Movies/.opti-tmp.mkv',
+      settings,
+      sampleProbe
+    );
     res.json({ command: `ffmpeg ${args.join(' ')}` });
   });
 

@@ -3,6 +3,8 @@ import type {
   DashboardSummary,
   DirectoryListing,
   Library,
+  LibrarySettingsOverride,
+  StatsSummary,
   SystemCapabilities,
   VideoJob,
 } from './types';
@@ -48,6 +50,8 @@ export const api = {
     path: string;
     includeSubfolders: boolean;
     extensions: string[];
+    watchEnabled?: boolean;
+    settingsOverrides?: LibrarySettingsOverride | null;
   }) =>
     request<Library>('/api/libraries', {
       method: 'POST',
@@ -61,6 +65,8 @@ export const api = {
       includeSubfolders: boolean;
       extensions: string[];
       enabled: boolean;
+      watchEnabled: boolean;
+      settingsOverrides: LibrarySettingsOverride | null;
     }>
   ) =>
     request<Library>(`/api/libraries/${id}`, {
@@ -81,6 +87,13 @@ export const api = {
     request<DirectoryListing>(
       `/api/fs/browse${dirPath ? `?path=${encodeURIComponent(dirPath)}` : ''}`
     ),
+
+  getStats: () => request<StatsSummary>('/api/stats'),
+  testNotification: (settings: Partial<ConversionSettings>) =>
+    request<{ ok: boolean; sentWebhook: boolean; error?: string }>('/api/notifications/test', {
+      method: 'POST',
+      body: JSON.stringify({ settings }),
+    }),
 
   getSettings: () => request<ConversionSettings>('/api/settings'),
   saveSettings: (settings: Partial<ConversionSettings>) =>

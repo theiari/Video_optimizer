@@ -4,16 +4,18 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { AppDatabase, DEFAULT_SETTINGS } from '../db.js';
+import { AppDatabase, DEFAULT_SETTINGS, resolveEffectiveSettings } from '../db.js';
 import {
   buildFfmpegArgs,
   detectBitDepthFromStream,
+  detectDolbyVisionFromStream,
   isHevcCodec,
   resolveTargetBitDepth,
 } from '../ffprobe.js';
 import { createApp } from '../index.js';
-import { isWithinScheduleWindow, resolveOutputPath } from '../optimizer.js';
+import { isWithinScheduleWindow, OptimizerEngine, resolveOutputPath } from '../optimizer.js';
 import { browseDirectory, scanLibrary } from '../scanner.js';
+import { LibraryWatcher } from '../watcher.js';
 import type { ProbeResult } from '../types.js';
 
 function makeProbe(overrides: Partial<ProbeResult> = {}): ProbeResult {
@@ -27,6 +29,8 @@ function makeProbe(overrides: Partial<ProbeResult> = {}): ProbeResult {
     pixelFormat: 'yuv420p',
     bitDepth: 8,
     isHdr: false,
+    isDolbyVision: false,
+    dolbyVisionProfile: null,
     colorPrimaries: null,
     colorTransfer: null,
     colorSpace: null,
@@ -127,6 +131,78 @@ test('buildFfmpegArgs generates bitrate mode with maxrate/bufsize', () => {
   assert.equal(args[args.indexOf('-c:a') + 1], 'libopus');
   assert.equal(args[args.indexOf('-b:a') + 1], '160k');
   assert.ok(!args.includes('-crf'));
+});
+
+test('two-pass encoding builds pass 1 null output and pass 2 final output args', () => {
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    rateControl: 'bitrate' as const,
+    bitrateKbps: 4500,
+    twoPass: true,
+  };
+  const pass1 = buildFfmpegArgs('/media/movie.mkv', '/dev/null', settings, makeProbe(), {
+    pass: 1,
+    passLogFile: '/tmp/.opti-pass-1',
+  });
+  assert.ok(pass1.includes('-an'));
+  assert.ok(pass1.includes('-sn'));
+  assert.equal(pass1[pass1.indexOf('-pass') + 1], '1');
+  assert.equal(pass1[pass1.indexOf('-passlogfile') + 1], '/tmp/.opti-pass-1');
+  assert.equal(pass1[pass1.indexOf('-f') + 1], 'null');
+
+  const pass2 = buildFfmpegArgs('/media/movie.mkv', '/media/.opti-tmp.mkv', settings, makeProbe(), {
+    pass: 2,
+    passLogFile: '/tmp/.opti-pass-1',
+  });
+  assert.ok(!pass2.includes('-an'));
+  assert.equal(pass2[pass2.indexOf('-pass') + 1], '2');
+  assert.equal(pass2[pass2.indexOf('-passlogfile') + 1], '/tmp/.opti-pass-1');
+  assert.equal(pass2[pass2.indexOf('-c:a') + 1], 'copy');
+});
+
+test('detectDolbyVisionFromStream detects DV profiles and codec tags', () => {
+  const dv81 = detectDolbyVisionFromStream({
+    side_data_list: [
+      {
+        side_data_type: 'DOVI configuration record',
+        dv_profile: 8,
+        dv_bl_signal_compatibility_id: 1,
+      },
+    ],
+  });
+  assert.deepEqual(dv81, { isDolbyVision: true, dolbyVisionProfile: '8.1' });
+
+  const dv5 = detectDolbyVisionFromStream({
+    side_data_list: [{ side_data_type: 'DOVI configuration record', dv_profile: 5 }],
+  });
+  assert.deepEqual(dv5, { isDolbyVision: true, dolbyVisionProfile: '5' });
+
+  const dvTag = detectDolbyVisionFromStream({ codec_tag_string: 'dvh1' });
+  assert.deepEqual(dvTag, { isDolbyVision: true, dolbyVisionProfile: null });
+
+  const nonDv = detectDolbyVisionFromStream({ codec_tag_string: 'hvc1', side_data_list: [] });
+  assert.deepEqual(nonDv, { isDolbyVision: false, dolbyVisionProfile: null });
+});
+
+test('cleanupStaleTempFiles removes orphaned .opti-tmp-* and .opti-pass-* files', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-clean-'));
+  try {
+    await fs.writeFile(path.join(tmpDir, '.opti-tmp-123.mkv'), 'temp');
+    await fs.writeFile(path.join(tmpDir, '.opti-pass-123-0.log'), 'log');
+    await fs.writeFile(path.join(tmpDir, 'real-movie.mkv'), 'keep');
+
+    const db = new AppDatabase(':memory:');
+    db.saveSettings({ customTempDir: tmpDir });
+    const engine = new OptimizerEngine(db);
+    const removed = await engine.cleanupStaleTempFiles();
+    assert.equal(removed, 2);
+
+    const remaining = await fs.readdir(tmpDir);
+    assert.deepEqual(remaining, ['real-movie.mkv']);
+    db.close();
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('isWithinScheduleWindow handles overnight and daytime windows', () => {
@@ -250,6 +326,8 @@ test('HTTP API serves health, settings, command preview, libraries, and dashboar
   try {
     const healthRes = await fetch(`${base}/api/health`);
     assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.headers.get('x-frame-options'), 'SAMEORIGIN');
+    assert.ok(healthRes.headers.get('content-security-policy')?.includes("default-src 'self'"));
     const health = (await healthRes.json()) as { ok: boolean };
     assert.equal(health.ok, true);
 
@@ -292,9 +370,79 @@ test('HTTP API serves health, settings, command preview, libraries, and dashboar
     const dash = (await dashRes.json()) as { pendingCount: number; maxRunners: number };
     assert.equal(dash.pendingCount, 1);
     assert.equal(dash.maxRunners, 2);
+
+    const statsRes = await fetch(`${base}/api/stats`);
+    assert.equal(statsRes.status, 200);
+    const stats = (await statsRes.json()) as { totalCompleted: number; byLibrary: unknown[] };
+    assert.equal(stats.totalCompleted, 0);
+    assert.ok(Array.isArray(stats.byLibrary));
+
+    const notifRes = await fetch(`${base}/api/notifications/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ settings: { notificationsEnabled: false } }),
+    });
+    assert.equal(notifRes.status, 200);
+    const notifJson = (await notifRes.json()) as { ok: boolean };
+    assert.equal(notifJson.ok, true);
   } finally {
     engine.stopAll();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('per-library settings overrides, watcher detection, and stats aggregation work', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-tier1-'));
+  const db = new AppDatabase(':memory:');
+  try {
+    db.saveSettings({ minFileSizeMb: 0 });
+    const lib = db.createLibrary({
+      name: 'Anime',
+      path: tmpDir,
+      watchEnabled: true,
+      settingsOverrides: { crf: 18, tune: 'animation', preset: 'slow' },
+    });
+    assert.equal(lib.watchEnabled, true);
+    assert.equal(lib.settingsOverrides?.crf, 18);
+    assert.equal(lib.settingsOverrides?.tune, 'animation');
+
+    const effective = resolveEffectiveSettings(db.getSettings(), lib);
+    assert.equal(effective.crf, 18);
+    assert.equal(effective.tune, 'animation');
+    assert.equal(effective.preset, 'slow');
+
+    const engine = new OptimizerEngine(db);
+    const watcher = new LibraryWatcher(db, engine, 50);
+    const videoFile = path.join(tmpDir, 'episode01.mkv');
+    await fs.writeFile(videoFile, Buffer.alloc(1024));
+
+    const queued = await watcher.handleDetectedFile(lib.id, videoFile);
+    assert.equal(queued, true);
+    const ignored = await watcher.handleDetectedFile(lib.id, path.join(tmpDir, 'notes.txt'));
+    assert.equal(ignored, false);
+
+    const jobs = db.listJobs('all');
+    assert.equal(jobs.length, 1);
+    db.updateJob(jobs[0].id, {
+      status: 'completed',
+      originalCodec: 'h264',
+      originalSizeBytes: 1000,
+      newSizeBytes: 400,
+      spaceSavedBytes: 600,
+      completedAt: '2026-12-02T09:00:00.000Z',
+    });
+
+    const stats = db.getStats();
+    assert.equal(stats.totalCompleted, 1);
+    assert.equal(stats.totalSavedBytes, 600);
+    assert.equal(stats.averageSavingsPercent, 60);
+    assert.equal(stats.byLibrary[0].libraryName, 'Anime');
+    assert.equal(stats.byCodec[0].codec, 'h264');
+    assert.equal(stats.dailySavings.length, 1);
+    watcher.closeAll();
+  } finally {
     db.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

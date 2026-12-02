@@ -112,6 +112,8 @@ export async function scanLibrary(
     let codec: string | null = null;
     let bitDepth: number | null = null;
     let isHdr = false;
+    let isDolbyVision = false;
+    let dolbyVisionProfile: string | null = null;
     let width: number | null = null;
     let height: number | null = null;
     let bitrate: number | null = null;
@@ -122,6 +124,8 @@ export async function scanLibrary(
       codec = probe.videoCodec;
       bitDepth = probe.bitDepth;
       isHdr = probe.isHdr;
+      isDolbyVision = probe.isDolbyVision;
+      dolbyVisionProfile = probe.dolbyVisionProfile;
       width = probe.width;
       height = probe.height;
       bitrate = probe.bitrate;
@@ -155,6 +159,8 @@ export async function scanLibrary(
         originalCodec: codec,
         originalBitDepth: bitDepth,
         isHdr,
+        isDolbyVision,
+        dolbyVisionProfile,
         originalWidth: width,
         originalHeight: height,
         originalBitrate: bitrate,

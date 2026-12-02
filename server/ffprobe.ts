@@ -33,6 +33,7 @@ export async function probeVideo(filePath: string): Promise<ProbeResult> {
       index?: number;
       codec_type?: string;
       codec_name?: string;
+      codec_tag_string?: string;
       profile?: string;
       width?: number;
       height?: number;
@@ -44,6 +45,12 @@ export async function probeVideo(filePath: string): Promise<ProbeResult> {
       bit_rate?: string;
       channels?: number;
       tags?: { language?: string };
+      side_data_list?: Array<{
+        side_data_type?: string;
+        dv_profile?: number;
+        dv_level?: number;
+        dv_bl_signal_compatibility_id?: number;
+      }>;
     }>;
   };
 
@@ -77,7 +84,9 @@ export async function probeVideo(filePath: string): Promise<ProbeResult> {
   const colorTransfer = videoStream?.color_transfer?.toLowerCase() ?? null;
   const colorPrimaries = videoStream?.color_primaries?.toLowerCase() ?? null;
   const colorSpace = videoStream?.color_space?.toLowerCase() ?? null;
+  const dv = detectDolbyVisionFromStream(videoStream);
   const isHdr =
+    dv.isDolbyVision ||
     colorTransfer === 'smpte2084' ||
     colorTransfer === 'arib-std-b67' ||
     colorPrimaries === 'bt2020';
@@ -92,12 +101,50 @@ export async function probeVideo(filePath: string): Promise<ProbeResult> {
     pixelFormat,
     bitDepth,
     isHdr,
+    isDolbyVision: dv.isDolbyVision,
+    dolbyVisionProfile: dv.dolbyVisionProfile,
     colorPrimaries,
     colorTransfer,
     colorSpace,
     audioStreams,
     subtitleStreams,
   };
+}
+
+export function detectDolbyVisionFromStream(videoStream?: {
+  codec_tag_string?: string;
+  side_data_list?: Array<{
+    side_data_type?: string;
+    dv_profile?: number;
+    dv_bl_signal_compatibility_id?: number;
+  }>;
+}): { isDolbyVision: boolean; dolbyVisionProfile: string | null } {
+  if (!videoStream) {
+    return { isDolbyVision: false, dolbyVisionProfile: null };
+  }
+
+  const doviEntry = videoStream.side_data_list?.find((sd) => {
+    const t = (sd.side_data_type ?? '').toLowerCase();
+    return t.includes('dovi configuration record') || t.includes('dolby vision');
+  });
+
+  if (doviEntry) {
+    let profileStr: string | null = null;
+    if (typeof doviEntry.dv_profile === 'number') {
+      profileStr =
+        doviEntry.dv_profile === 8 && typeof doviEntry.dv_bl_signal_compatibility_id === 'number'
+          ? `${doviEntry.dv_profile}.${doviEntry.dv_bl_signal_compatibility_id}`
+          : String(doviEntry.dv_profile);
+    }
+    return { isDolbyVision: true, dolbyVisionProfile: profileStr };
+  }
+
+  const tag = (videoStream.codec_tag_string ?? '').toLowerCase();
+  if (tag === 'dvh1' || tag === 'dvhe') {
+    return { isDolbyVision: true, dolbyVisionProfile: null };
+  }
+
+  return { isDolbyVision: false, dolbyVisionProfile: null };
 }
 
 export function detectBitDepthFromStream(
@@ -216,12 +263,20 @@ const BITMAP_SUBTITLE_CODECS = new Set([
   'vobsub',
 ]);
 
+export interface BuildFfmpegOptions {
+  pass?: 1 | 2;
+  passLogFile?: string;
+}
+
 export function buildFfmpegArgs(
   inputPath: string,
   outputPath: string,
   settings: ConversionSettings,
-  probe?: ProbeResult
+  probe?: ProbeResult,
+  options?: BuildFfmpegOptions
 ): string[] {
+  const isPass1 = options?.pass === 1;
+  const isPass2 = options?.pass === 2;
   const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error'];
 
   if (settings.threadsPerWorker > 0) {
@@ -237,56 +292,61 @@ export function buildFfmpegArgs(
   // Map primary video stream
   args.push('-map', '0:v:0');
 
-  // Audio stream mapping (optional language filtering inspired by Unmanic/Tdarr)
-  const langFilter = parseLanguageList(settings.keepAudioLanguages);
-  if (langFilter.length > 0 && probe && probe.audioStreams.length > 0) {
-    const matched = probe.audioStreams.filter(
-      (a) => a.language && langFilter.includes(a.language)
-    );
-    if (matched.length > 0) {
-      for (const stream of matched) {
-        args.push('-map', `0:${stream.index}`);
+  const isMp4Output = !isPass1 && outputPath.toLowerCase().endsWith('.mp4');
+
+  if (isPass1) {
+    args.push('-an', '-sn');
+  } else {
+    // Audio stream mapping (optional language filtering inspired by Unmanic/Tdarr)
+    const langFilter = parseLanguageList(settings.keepAudioLanguages);
+    if (langFilter.length > 0 && probe && probe.audioStreams.length > 0) {
+      const matched = probe.audioStreams.filter(
+        (a) => a.language && langFilter.includes(a.language)
+      );
+      if (matched.length > 0) {
+        for (const stream of matched) {
+          args.push('-map', `0:${stream.index}`);
+        }
+      } else {
+        // Fallback: keep all audio so we never accidentally strip all audio!
+        args.push('-map', '0:a?');
       }
     } else {
-      // Fallback: keep all audio so we never accidentally strip all audio!
       args.push('-map', '0:a?');
     }
-  } else {
-    args.push('-map', '0:a?');
-  }
 
-  // Subtitle mapping
-  const isMp4Output = outputPath.toLowerCase().endsWith('.mp4');
-  const effectiveSubMode =
-    settings.subtitleMode ?? (settings.keepSubtitles ? 'copy' : 'drop');
+    // Subtitle mapping
+    const effectiveSubMode =
+      settings.subtitleMode ?? (settings.keepSubtitles ? 'copy' : 'drop');
 
-  if (effectiveSubMode !== 'drop' && (!probe || probe.subtitleStreams.length > 0)) {
-    if (effectiveSubMode === 'text_only' && probe) {
-      const textSubs = probe.subtitleStreams.filter(
-        (s) => !BITMAP_SUBTITLE_CODECS.has(s.codec)
-      );
-      for (const s of textSubs) {
-        args.push('-map', `0:${s.index}`);
+    if (effectiveSubMode !== 'drop' && (!probe || probe.subtitleStreams.length > 0)) {
+      if (effectiveSubMode === 'text_only' && probe) {
+        const textSubs = probe.subtitleStreams.filter(
+          (s) => !BITMAP_SUBTITLE_CODECS.has(s.codec)
+        );
+        for (const s of textSubs) {
+          args.push('-map', `0:${s.index}`);
+        }
+        if (textSubs.length > 0) {
+          args.push('-c:s', isMp4Output ? 'mov_text' : 'copy');
+        }
+      } else if (isMp4Output) {
+        const hasBitmapSubs = probe?.subtitleStreams.some((s) =>
+          BITMAP_SUBTITLE_CODECS.has(s.codec)
+        );
+        if (!hasBitmapSubs) {
+          args.push('-map', '0:s?', '-c:s', 'mov_text');
+        }
+      } else {
+        args.push('-map', '0:s?', '-c:s', 'copy');
       }
-      if (textSubs.length > 0) {
-        args.push('-c:s', isMp4Output ? 'mov_text' : 'copy');
-      }
-    } else if (isMp4Output) {
-      const hasBitmapSubs = probe?.subtitleStreams.some((s) =>
-        BITMAP_SUBTITLE_CODECS.has(s.codec)
-      );
-      if (!hasBitmapSubs) {
-        args.push('-map', '0:s?', '-c:s', 'mov_text');
-      }
-    } else {
-      args.push('-map', '0:s?', '-c:s', 'copy');
     }
-  }
 
-  if (settings.keepMetadata) {
-    args.push('-map_metadata', '0', '-map_chapters', '0');
-  } else {
-    args.push('-map_metadata', '-1', '-map_chapters', '-1');
+    if (settings.keepMetadata) {
+      args.push('-map_metadata', '0', '-map_chapters', '0');
+    } else {
+      args.push('-map_metadata', '-1', '-map_chapters', '-1');
+    }
   }
 
   // Video filter chain (Deinterlace + Max Resolution Downscale + Custom VF)
@@ -436,22 +496,31 @@ export function buildFfmpegArgs(
     if (probe.colorSpace) args.push('-colorspace', probe.colorSpace);
   }
 
-  // Audio configuration
-  const effectiveAudioMode = resolveEffectiveAudioMode(settings, probe);
-  if (effectiveAudioMode === 'copy') {
-    args.push('-c:a', 'copy');
-  } else {
-    const codecFlag =
-      effectiveAudioMode === 'aac'
-        ? 'aac'
-        : effectiveAudioMode === 'ac3'
-          ? 'ac3'
-          : 'libopus';
-    args.push('-c:a', codecFlag, '-b:a', `${settings.audioBitrateKbps}k`);
-    if (settings.audioChannels === 'stereo') {
-      args.push('-ac', '2');
-    } else if (settings.audioChannels === '5.1') {
-      args.push('-ac', '6');
+  // Audio configuration (skip on pass 1)
+  if (!isPass1) {
+    const effectiveAudioMode = resolveEffectiveAudioMode(settings, probe);
+    if (effectiveAudioMode === 'copy') {
+      args.push('-c:a', 'copy');
+    } else {
+      const codecFlag =
+        effectiveAudioMode === 'aac'
+          ? 'aac'
+          : effectiveAudioMode === 'ac3'
+            ? 'ac3'
+            : 'libopus';
+      args.push('-c:a', codecFlag, '-b:a', `${settings.audioBitrateKbps}k`);
+      if (settings.audioChannels === 'stereo') {
+        args.push('-ac', '2');
+      } else if (settings.audioChannels === '5.1') {
+        args.push('-ac', '6');
+      }
+    }
+  }
+
+  if (isPass1 || isPass2) {
+    args.push('-pass', isPass1 ? '1' : '2');
+    if (options?.passLogFile) {
+      args.push('-passlogfile', options.passLogFile);
     }
   }
 
@@ -461,6 +530,10 @@ export function buildFfmpegArgs(
 
   if (isMp4Output) {
     args.push('-movflags', '+faststart', '-tag:v', 'hvc1');
+  }
+
+  if (isPass1) {
+    args.push('-f', 'null');
   }
 
   args.push('-progress', 'pipe:1', '-nostats', outputPath);

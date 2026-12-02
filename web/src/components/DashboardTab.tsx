@@ -227,6 +227,11 @@ export function DashboardTab({
                         {job.originalBitDepth ? ` ${job.originalBitDepth}b` : ''} → HEVC
                         {job.targetBitDepth ? ` ${job.targetBitDepth}b` : ''}
                       </span>
+                      {job.isDolbyVision && (
+                        <span className="rounded-md bg-purple-500/20 px-2 py-0.5 text-[11px] font-semibold text-purple-300">
+                          DV{job.dolbyVisionProfile ? ` ${job.dolbyVisionProfile}` : ''}
+                        </span>
+                      )}
                       {job.isHdr && (
                         <span className="rounded-md bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-300">
                           HDR
@@ -486,6 +491,11 @@ export function DashboardTab({
                         {job.originalCodec ?? 'auto'}
                         {job.originalBitDepth ? ` ${job.originalBitDepth}b` : ''}
                       </span>
+                      {job.isDolbyVision && (
+                        <span className="ml-1 rounded bg-purple-500/20 px-1 py-0.5 text-[10px] font-semibold text-purple-300">
+                          DV{job.dolbyVisionProfile ? ` ${job.dolbyVisionProfile}` : ''}
+                        </span>
+                      )}
                       {job.isHdr && (
                         <span className="ml-1 rounded bg-amber-500/20 px-1 py-0.5 text-[10px] font-semibold text-amber-300">
                           HDR

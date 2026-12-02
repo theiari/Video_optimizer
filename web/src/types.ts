@@ -12,6 +12,7 @@ export type ProcessPriority = 'normal' | 'below_normal' | 'low' | 'idle';
 export type MaxResolution = 'original' | '2160p' | '1080p' | '720p';
 export type DeinterlaceMode = 'none' | 'yadif' | 'bwdif';
 export type TempDirMode = 'alongside' | 'custom';
+export type DolbyVisionMode = 'preserve' | 'strip_to_hdr10' | 'skip';
 
 export interface ConversionSettings {
   encoder: EncoderType;
@@ -20,6 +21,7 @@ export interface ConversionSettings {
   bitrateKbps: number;
   maxBitrateKbps: number;
   bufsizeKbps: number;
+  twoPass: boolean;
   preset: string;
   bitDepthMode: BitDepthMode;
   hevcProfile: HevcProfile;
@@ -27,6 +29,7 @@ export interface ConversionSettings {
   tune: TuneMode;
   aqMode: number;
   preserveHdrMetadata: boolean;
+  dolbyVisionMode: DolbyVisionMode;
   x265Params: string;
   extraArgs: string;
 
@@ -63,6 +66,22 @@ export interface ConversionSettings {
   preserveTimestamps: boolean;
   autoQueueOnScan: boolean;
   autoStartQueue: boolean;
+
+  notificationsEnabled: boolean;
+  webhookUrl: string;
+  notifyOnQueueComplete: boolean;
+  notifyOnJobFailed: boolean;
+  browserNotifications: boolean;
+}
+
+export interface LibrarySettingsOverride {
+  crf?: number;
+  preset?: string;
+  tune?: TuneMode;
+  bitDepthMode?: BitDepthMode;
+  audioMode?: AudioMode;
+  maxResolution?: MaxResolution;
+  dolbyVisionMode?: DolbyVisionMode;
 }
 
 export interface Library {
@@ -72,12 +91,44 @@ export interface Library {
   includeSubfolders: boolean;
   extensions: string[];
   enabled: boolean;
+  watchEnabled: boolean;
+  settingsOverrides: LibrarySettingsOverride | null;
   lastScannedAt: string | null;
   fileCount: number;
   hevcCount: number;
   pendingCount: number;
   totalSizeBytes: number;
   createdAt: string;
+}
+
+export interface StatsSummary {
+  totalCompleted: number;
+  totalSkipped: number;
+  totalFailed: number;
+  totalOriginalBytes: number;
+  totalNewBytes: number;
+  totalSavedBytes: number;
+  averageSavingsPercent: number;
+  byLibrary: Array<{
+    libraryId: number | null;
+    libraryName: string;
+    completedCount: number;
+    originalBytes: number;
+    newBytes: number;
+    savedBytes: number;
+  }>;
+  byCodec: Array<{
+    codec: string;
+    count: number;
+    originalBytes: number;
+    savedBytes: number;
+  }>;
+  dailySavings: Array<{
+    date: string;
+    count: number;
+    savedBytes: number;
+    originalBytes: number;
+  }>;
 }
 
 export type JobStatus =
@@ -100,6 +151,8 @@ export interface VideoJob {
   originalBitDepth: number | null;
   targetBitDepth: number | null;
   isHdr: boolean;
+  isDolbyVision: boolean;
+  dolbyVisionProfile: string | null;
   originalWidth: number | null;
   originalHeight: number | null;
   originalBitrate: number | null;

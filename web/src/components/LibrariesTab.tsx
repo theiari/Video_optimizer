@@ -1,14 +1,25 @@
 import { useState } from 'react';
 import {
+  Eye,
   FolderOpen,
   FolderPlus,
   FolderTree,
   Loader2,
   RefreshCw,
+  Sliders,
   Trash2,
 } from 'lucide-react';
 import { api } from '../api';
-import type { Library, SystemCapabilities } from '../types';
+import type {
+  AudioMode,
+  BitDepthMode,
+  DolbyVisionMode,
+  Library,
+  LibrarySettingsOverride,
+  MaxResolution,
+  SystemCapabilities,
+  TuneMode,
+} from '../types';
 import { formatBytes, formatRelativeTime } from '../utils';
 import { FolderBrowserModal } from './FolderBrowserModal';
 
@@ -28,10 +39,13 @@ export function LibrariesTab({
   const [name, setName] = useState('');
   const [folderPath, setFolderPath] = useState(capabilities?.defaultMediaRoot ?? '/media');
   const [includeSubfolders, setIncludeSubfolders] = useState(true);
+  const [watchEnabled, setWatchEnabled] = useState(false);
   const [extensions, setExtensions] = useState<string[]>(['.mkv', '.mp4', '.avi', '.mov', '.ts', '.m4v']);
   const [showBrowser, setShowBrowser] = useState(false);
   const [saving, setSaving] = useState(false);
   const [scanningId, setScanningId] = useState<number | 'all' | null>(null);
+  const [editingOverridesId, setEditingOverridesId] = useState<number | null>(null);
+  const [overrideDraft, setOverrideDraft] = useState<LibrarySettingsOverride>({});
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -52,6 +66,7 @@ export function LibrariesTab({
         path: folderPath.trim(),
         includeSubfolders,
         extensions,
+        watchEnabled,
       });
       setName('');
       setNotice(`Added library "${created.name}". Click "Scan & Queue" to discover files.`);
@@ -100,6 +115,27 @@ export function LibrariesTab({
 
   const handleToggleEnabled = async (lib: Library) => {
     await api.updateLibrary(lib.id, { enabled: !lib.enabled });
+    onRefresh();
+  };
+
+  const handleToggleWatch = async (lib: Library) => {
+    await api.updateLibrary(lib.id, { watchEnabled: !lib.watchEnabled });
+    onRefresh();
+  };
+
+  const openOverrides = (lib: Library) => {
+    if (editingOverridesId === lib.id) {
+      setEditingOverridesId(null);
+      return;
+    }
+    setOverrideDraft(lib.settingsOverrides ?? {});
+    setEditingOverridesId(lib.id);
+  };
+
+  const saveOverrides = async (libId: number) => {
+    await api.updateLibrary(libId, { settingsOverrides: overrideDraft });
+    setEditingOverridesId(null);
+    setNotice('Saved per-library settings overrides.');
     onRefresh();
   };
 
@@ -203,6 +239,17 @@ export function LibrariesTab({
               />
               <FolderTree className="h-3.5 w-3.5 text-slate-400" />
               Include all subfolders
+            </label>
+
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+              <input
+                type="checkbox"
+                checked={watchEnabled}
+                onChange={(e) => setWatchEnabled(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
+              />
+              <Eye className="h-3.5 w-3.5 text-slate-400" />
+              Auto-watch new files
             </label>
 
             <div className="flex flex-wrap items-center gap-1.5">
@@ -341,12 +388,203 @@ export function LibrariesTab({
                       <FolderTree className="h-3 w-3" />
                       {lib.includeSubfolders ? 'Subfolders: On' : 'Subfolders: Off'}
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleWatch(lib)}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] ${
+                        lib.watchEnabled
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : 'bg-slate-900 text-slate-500 hover:text-slate-300'
+                      }`}
+                    >
+                      <Eye className="h-3 w-3" />
+                      {lib.watchEnabled ? 'Watch: On' : 'Watch: Off'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openOverrides(lib)}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] ${
+                        lib.settingsOverrides
+                          ? 'bg-indigo-500/20 text-indigo-300'
+                          : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <Sliders className="h-3 w-3" />
+                      {lib.settingsOverrides ? 'Overrides Active' : 'Overrides'}
+                    </button>
                     <span className="font-mono text-[11px] text-slate-500">
                       {lib.extensions.join(', ')}
                     </span>
                   </div>
                   <span>Last scan: {formatRelativeTime(lib.lastScannedAt)}</span>
                 </div>
+
+                {editingOverridesId === lib.id && (
+                  <div className="mt-4 space-y-3 rounded-xl border border-indigo-500/30 bg-slate-950/80 p-4">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-white">
+                        Per-Library Encoding Overrides (blank = use Global)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setOverrideDraft({})}
+                        className="text-[11px] text-slate-400 hover:text-slate-200"
+                      >
+                        Reset to Global
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                      <div>
+                        <label className="mb-1 block text-[11px] text-slate-400">CRF / CQ</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={51}
+                          placeholder="Global"
+                          value={overrideDraft.crf ?? ''}
+                          onChange={(e) =>
+                            setOverrideDraft((p) => ({
+                              ...p,
+                              crf: e.target.value === '' ? undefined : Number(e.target.value),
+                            }))
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-slate-400">Preset</label>
+                        <select
+                          value={overrideDraft.preset ?? ''}
+                          onChange={(e) =>
+                            setOverrideDraft((p) => ({
+                              ...p,
+                              preset: e.target.value || undefined,
+                            }))
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                        >
+                          <option value="">Global</option>
+                          <option value="faster">faster</option>
+                          <option value="fast">fast</option>
+                          <option value="medium">medium</option>
+                          <option value="slow">slow</option>
+                          <option value="slower">slower</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-slate-400">x265 Tune</label>
+                        <select
+                          value={overrideDraft.tune ?? ''}
+                          onChange={(e) =>
+                            setOverrideDraft((p) => ({
+                              ...p,
+                              tune: (e.target.value as TuneMode) || undefined,
+                            }))
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                        >
+                          <option value="">Global</option>
+                          <option value="none">None</option>
+                          <option value="grain">Film Grain</option>
+                          <option value="animation">Animation / Anime</option>
+                          <option value="fastdecode">Fast Decode</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-slate-400">Bit-Depth</label>
+                        <select
+                          value={overrideDraft.bitDepthMode ?? ''}
+                          onChange={(e) =>
+                            setOverrideDraft((p) => ({
+                              ...p,
+                              bitDepthMode: (e.target.value as BitDepthMode) || undefined,
+                            }))
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                        >
+                          <option value="">Global</option>
+                          <option value="auto">Auto</option>
+                          <option value="8bit">8-bit</option>
+                          <option value="10bit">10-bit</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-slate-400">Audio</label>
+                        <select
+                          value={overrideDraft.audioMode ?? ''}
+                          onChange={(e) =>
+                            setOverrideDraft((p) => ({
+                              ...p,
+                              audioMode: (e.target.value as AudioMode) || undefined,
+                            }))
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                        >
+                          <option value="">Global</option>
+                          <option value="copy">Copy</option>
+                          <option value="smart_aac">Smart AAC</option>
+                          <option value="aac">AAC</option>
+                          <option value="opus">Opus</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-slate-400">Max Res</label>
+                        <select
+                          value={overrideDraft.maxResolution ?? ''}
+                          onChange={(e) =>
+                            setOverrideDraft((p) => ({
+                              ...p,
+                              maxResolution: (e.target.value as MaxResolution) || undefined,
+                            }))
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                        >
+                          <option value="">Global</option>
+                          <option value="original">Original</option>
+                          <option value="2160p">2160p</option>
+                          <option value="1080p">1080p</option>
+                          <option value="720p">720p</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-slate-400">
+                          Dolby Vision
+                        </label>
+                        <select
+                          value={overrideDraft.dolbyVisionMode ?? ''}
+                          onChange={(e) =>
+                            setOverrideDraft((p) => ({
+                              ...p,
+                              dolbyVisionMode: (e.target.value as DolbyVisionMode) || undefined,
+                            }))
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                        >
+                          <option value="">Global</option>
+                          <option value="preserve">Preserve</option>
+                          <option value="strip_to_hdr10">Strip to HDR10</option>
+                          <option value="skip">Skip DV</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div className="flex justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setEditingOverridesId(null)}
+                        className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void saveOverrides(lib.id)}
+                        className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+                      >
+                        Save Overrides
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })}
